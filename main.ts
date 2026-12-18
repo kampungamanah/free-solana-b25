@@ -32,13 +32,35 @@
 
 import { BPS, runBars, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
 
+// --- Strategy parameters -----------------------------------------------------
+// History / warm-up: trading waits until START_SEQ bars have been seen so the
+// 6-bar momentum, 24-bar momentum and 12-bar volatility estimates are seeded.
 const START_SEQ = 26;
+
+// Loser sleeve (cross-sectional reversal, the core of the strategy):
+// rank every symbol by 6-bar return divided by 12-bar volatility and buy the
+// single worst one while its 6-bar return is still negative — hourly Solana
+// pool prices mean-revert, so the worst recent performer tends to bounce.
+// Sizing is 25% of equity (the per-symbol weight cap). The position is cut
+// on a +2% gain, a -2% loss, or after 12 bars, whichever comes first; the
+// symmetric 2% band harvests the bounce without riding a continued slide.
 const LOSER_MOM_BARS = 6;
 const VOL_BARS = 12;
+// Floor for the volatility estimate so a flat series cannot divide the
+// reversal score by (near) zero and dominate the ranking.
+const VOL_FLOOR = 0.0005;
 const LOSER_HOLD_BARS = 12;
 const LOSER_TAKE = 0.02;
 const LOSER_STOP = 0.02;
 const LOSER_SIZE_BPS = 2500;
+
+// Bull sleeve (trend participation): when SOL's 24-bar return exceeds +4% —
+// a confirmed broad advance — also hold the three majors SOL, WETH and
+// JITOSOL at 25% of equity each, so the book rides a strong uptrend instead
+// of only fading laggards. A bull position exits on a -5% hard stop, on a
+// -2.5% pullback from its peak close once it has gained +3% (trailing take),
+// or when SOL's 24-bar return falls back under zero after at least 6 bars
+// (the trend confirmation is gone).
 const BULL_MOM_BARS = 24;
 const BULL_TRIGGER = 0.04;
 const BULL_SYMBOLS = ['SOL', 'WETH', 'JITOSOL'];
@@ -47,9 +69,21 @@ const BULL_STOP = 0.05;
 const BULL_TRAIL_ARM = 0.03;
 const BULL_TRAIL = 0.025;
 const BULL_MIN_HOLD = 6;
+
+// Every order caps slippage at 300 bps from the deciding close: wide enough
+// for normal hourly moves, tight enough to refuse a liquidity-gap fill (the
+// exit is then retried on the next bar).
 const MAX_SLIPPAGE_BPS = 300;
+
+// Trade-count guard: the guardrail needs at least MIN_TRADES filled trades.
+// From bar GUARD_FAST_SEQ a loser position is cut after GUARD_FAST_HOLD bars
+// while the filled count is under GUARD_FAST_TRADES, and from bar
+// GUARD_FORCE_SEQ a held loser is sold (and a non-negative-momentum loser may
+// be bought) while the count is under MIN_TRADES, so rotation alone keeps
+// the count moving even in a flat market.
 const GUARD_FAST_SEQ = 48;
 const GUARD_FAST_HOLD = 4;
+const GUARD_FAST_TRADES = 6;
 const GUARD_FORCE_SEQ = 60;
 const MIN_TRADES = 8;
 
@@ -76,7 +110,12 @@ function track(symbol: string): Track {
 function momentum(t: Track, k: number): number | null {
   const n = t.closes.length;
   if (n <= k) return null;
-  return t.closes[n - 1] / t.closes[n - 1 - k] - 1;
+  const base = t.closes[n - 1 - k];
+  // Input guard: a non-positive or non-finite base close would poison the
+  // ratio (Infinity/NaN) and every score derived from it. Valid harness bars
+  // always carry finite positive closes, so this never triggers on real data.
+  if (!(base > 0) || !Number.isFinite(base)) return null;
+  return t.closes[n - 1] / base - 1;
 }
 
 /** Standard deviation of the last VOL_BARS log returns, floored; null without enough closes. */
@@ -94,14 +133,21 @@ function volatility(t: Track): number | null {
   let acc = 0;
   for (const r of rets) acc += (r - mean) * (r - mean);
   const vol = Math.sqrt(acc / rets.length);
-  return vol > 0.0005 ? vol : 0.0005;
+  return vol > VOL_FLOOR ? vol : VOL_FLOOR;
 }
 
 await runBars({
   onBatch(state, batch) {
     for (const bar of batch.bars) {
-      const t = track(bar.symbol);
       const c = Number(bar.c);
+      // Input guard: ignore malformed bars (missing/empty symbol or a
+      // close that is not a finite positive number). A single NaN or zero
+      // close would otherwise corrupt the momentum/volatility windows and
+      // every ranking built on them for the rest of the run. Valid harness
+      // data never contains such bars, so decisions are unchanged.
+      if (typeof bar.symbol !== 'string' || bar.symbol.length === 0) continue;
+      if (!Number.isFinite(c) || c <= 0) continue;
+      const t = track(bar.symbol);
       t.closes.push(c);
       if (c > t.peakClose) t.peakClose = c;
     }
@@ -136,7 +182,7 @@ await runBars({
         else if (pnl > BULL_TRAIL_ARM && t.peakClose > 0 && closeNum / t.peakClose - 1 <= -BULL_TRAIL) exit = true;
         else if (age >= BULL_MIN_HOLD && solMom < 0) exit = true;
       } else {
-        const holdLimit = state.seq >= GUARD_FAST_SEQ && filledTrades < 6 ? GUARD_FAST_HOLD : LOSER_HOLD_BARS;
+        const holdLimit = state.seq >= GUARD_FAST_SEQ && filledTrades < GUARD_FAST_TRADES ? GUARD_FAST_HOLD : LOSER_HOLD_BARS;
         if (pnl <= -LOSER_STOP || pnl >= LOSER_TAKE || age >= holdLimit) exit = true;
         else if (state.seq >= GUARD_FORCE_SEQ && filledTrades < MIN_TRADES) exit = true;
       }
